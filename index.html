@@ -42,6 +42,11 @@ dialog{border:1px solid var(--line);border-radius:14px;padding:16px}.thumbs{disp
 </head>
 <body>
 <header><h1>📷 圖片轉文字 → 插入 Word</h1><button id="btnSet" aria-label="設定">⚙ 設定</button></header>
+<dialog id="cropDlg"><div style="max-width:92vw">
+<p class="note" style="margin:0 0 6px">用手指在圖上拖曳，框出要翻譯的範圍</p>
+<div id="cropWrap" style="position:relative;touch-action:none;line-height:0;max-height:70vh;overflow:hidden"><img id="cropImg" style="max-width:100%;max-height:70vh"><div id="cropBox" style="position:absolute;border:2px solid #e11d48;background:rgba(225,29,72,.15);display:none"></div></div>
+<div class="row" style="margin-top:8px"><button id="cropFull" type="button">用整張</button><button id="cropCancel" type="button">略過這張</button><button class="primary" id="cropOk" type="button">使用框選範圍</button></div>
+</div></dialog>
 <dialog id="dlg"><form method="dialog" style="min-width:260px;max-width:90vw">
 <h3 style="margin:0 0 8px">設定</h3>
 <label class="note">Anthropic API Key（只存在這支手機的瀏覽器，只會傳給 Anthropic）</label>
@@ -77,6 +82,8 @@ dialog{border:1px solid var(--line);border-radius:14px;padding:16px}.thumbs{disp
     <label><input type="radio" name="tgt" value="tw" checked> 繁體</label>
     <label><input type="radio" name="tgt" value="cn"> 簡體</label>
   </div>
+  <div style="margin-top:8px"><label><input type="checkbox" id="onlyTr" checked> 只輸出中文翻譯（不產生原文，較不易被擋）</label></div>
+  <div style="margin-top:4px"><label><input type="checkbox" id="cropOn"> 辨識前先框選範圍（一次只處理一小段）</label></div>
 </section>
 
 <section>
@@ -553,7 +560,14 @@ function syncStyle(){$('#custom').hidden=sty()!=='custom'}
 $$('input[name=sty]').forEach(r=>r.onchange=syncStyle);
 
 /* ---- 圖片 OCR（直接在瀏覽器呼叫 Claude） ---- */
-const PROMPT=t=>`你是文件數位化助手。請辨識圖片中的所有文字，保持原本的段落順序與分段（段落之間空一行）。
+const PROMPT=(t,only)=>only?`你是翻譯助手。請閱讀圖片中的文字，只輸出${t}翻譯，保持原本的段落順序與分段（段落之間空一行）。
+規則：
+1. 忠實翻譯，不要摘要、不要評論、不要輸出原文。
+2. 若圖片文字本來就是中文，原樣輸出即可。
+3. 看不清楚的字用 [?] 標示；專有名詞可在第一次出現時以括號保留原文。
+請嚴格依下列格式輸出：
+<language>原文的主要語言名稱</language>
+<chinese>中文文字</chinese>`:`你是文件數位化助手。請辨識圖片中的所有文字，保持原本的段落順序與分段（段落之間空一行）。
 規則：
 1. 只輸出圖片裡真的有的文字，不要加說明；看不清楚的字用 [?] 標示。
 2. 判斷主要語言。若圖片文字已是中文，原樣輸出，不要改寫，也不要轉換繁簡。
@@ -563,29 +577,53 @@ const PROMPT=t=>`你是文件數位化助手。請辨識圖片中的所有文字
 <language>主要語言名稱</language>
 <original>辨識出的原文（若本來就是中文則留空）</original>
 <chinese>最終中文文字</chinese>`;
-async function toJpegB64(file){
-  const url=URL.createObjectURL(file);
+async function loadImg(file){const url=URL.createObjectURL(file);const img=new Image();img.src=url;await img.decode();img._url=url;return img}
+async function toJpegB64(file,crop){
+  const img=await loadImg(file);
   try{
-    const img=new Image();img.src=url;await img.decode();
-    const sc=Math.min(1,2000/Math.max(img.naturalWidth,img.naturalHeight));
-    const c=document.createElement('canvas');c.width=Math.round(img.naturalWidth*sc);c.height=Math.round(img.naturalHeight*sc);
-    c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+    const sx=crop?crop.x:0,sy=crop?crop.y:0,sw=crop?crop.w:img.naturalWidth,sh=crop?crop.h:img.naturalHeight;
+    const sc=Math.min(1,2000/Math.max(sw,sh));
+    const c=document.createElement('canvas');c.width=Math.max(1,Math.round(sw*sc));c.height=Math.max(1,Math.round(sh*sc));
+    c.getContext('2d').drawImage(img,sx,sy,sw,sh,0,0,c.width,c.height);
     return c.toDataURL('image/jpeg',.88).split(',')[1];
-  }finally{URL.revokeObjectURL(url)}
+  }finally{URL.revokeObjectURL(img._url)}
 }
-async function ocr(file,target){
+/* 讓使用者在圖上框選範圍；回傳 {x,y,w,h}（原圖像素）、'full'、或 null（略過） */
+function pickCrop(file){
+  return new Promise(async res=>{
+    const img=await loadImg(file);const el=$('#cropImg'),wrap=$('#cropWrap'),box=$('#cropBox'),dlg=$('#cropDlg');
+    el.src=img._url;await new Promise(r=>{el.onload=r;if(el.complete)r()});
+    box.style.display='none';let sel=null,start=null;
+    const pos=e=>{const b=el.getBoundingClientRect();return{x:Math.max(0,Math.min(e.clientX-b.left,b.width)),y:Math.max(0,Math.min(e.clientY-b.top,b.height))}};
+    wrap.onpointerdown=e=>{start=pos(e);wrap.setPointerCapture(e.pointerId);sel=null};
+    wrap.onpointermove=e=>{if(!start)return;const p=pos(e);const x=Math.min(start.x,p.x),y=Math.min(start.y,p.y),w=Math.abs(p.x-start.x),h=Math.abs(p.y-start.y);
+      Object.assign(box.style,{display:'block',left:x+'px',top:y+'px',width:w+'px',height:h+'px'});sel={x,y,w,h}};
+    wrap.onpointerup=()=>{start=null};
+    const done=v=>{dlg.close();URL.revokeObjectURL(img._url);res(v)};
+    $('#cropFull').onclick=()=>done('full');
+    $('#cropCancel').onclick=()=>done(null);
+    $('#cropOk').onclick=()=>{
+      if(!sel||sel.w<10||sel.h<10)return toast('請先在圖上拖曳框出範圍');
+      const k=img.naturalWidth/el.getBoundingClientRect().width;
+      done({x:Math.round(sel.x*k),y:Math.round(sel.y*k),w:Math.round(sel.w*k),h:Math.round(sel.h*k)});
+    };
+    dlg.oncancel=e=>{e.preventDefault();done(null)};
+    dlg.showModal();
+  });
+}
+async function ocr(file,target,crop,only){
   if(MOCK)return{language:'English(mock)',original:'Hello world.',chinese:'【模擬】你好，世界。\n\n這是一段測試文字。'};
   const key=ls.get('akey');
   if(!key){$('#btnSet').click();throw new Error('請先設定 API Key')}
-  const b64=await toJpegB64(file);
+  const b64=await toJpegB64(file,crop);
   const res=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{
       'content-type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01',
       'anthropic-dangerous-direct-browser-access':'true'},
     body:JSON.stringify({model:ls.get('model')||'claude-sonnet-5-5',max_tokens:8000,messages:[{role:'user',content:[
       {type:'image',source:{type:'base64',media_type:'image/jpeg',data:b64}},
-      {type:'text',text:PROMPT(target==='cn'?'簡體中文':'繁體中文')}]}]})});
+      {type:'text',text:PROMPT(target==='cn'?'簡體中文':'繁體中文',only)}]}]})});
   const j=await res.json().catch(()=>({}));
-  if(!res.ok)throw new Error(res.status===401?'API Key 無效或沒有餘額，請檢查設定':(j.error&&j.error.message)||('錯誤 '+res.status));
+  if(!res.ok){const m=(j.error&&j.error.message)||'';throw new Error(res.status===401?'API Key 無效或沒有餘額，請檢查設定':/content filter/i.test(m)?'被內容過濾擋下。請勾選「只輸出中文翻譯」、改用框選較小範圍，或重試':m||('錯誤 '+res.status))}
   const out=(j.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('');
   const g=t=>{const m=out.match(new RegExp(`<${t}>([\\s\\S]*?)</${t}>`));return m?m[1].trim():''};
   return{language:g('language'),original:g('original'),chinese:g('chinese')||out.trim()};
@@ -599,11 +637,13 @@ async function runOcr(files){
   for(const f of files){
     const tag=document.createElement('div');tag.textContent='辨識中… '+(f.name||'照片');th.appendChild(tag);
     try{
-      const j=await ocr(f,$('input[name=tgt]:checked').value);
+      let crop=null;
+      if($('#cropOn').checked&&!MOCK){const c=await pickCrop(f);if(c===null){tag.textContent='略過 '+(f.name||'照片');continue}if(c!=='full')crop=c}
+      const j=await ocr(f,$('input[name=tgt]:checked').value,crop,$('#onlyTr').checked);
       const ta=$('#text');ta.value=(ta.value?ta.value.trimEnd()+'\n\n':'')+j.chinese;
       $('#langRow').innerHTML='<span class="tag"></span><span></span>';
       $('#langRow .tag').textContent='原文語言：'+(j.language||'未知');
-      $('#langRow span:last-child').textContent=j.original?'已翻譯成中文':'已是中文，未翻譯';
+      $('#langRow span:last-child').textContent=(j.original||(j.language&&!/中文|chinese/i.test(j.language)))?'已翻譯成中文':'已是中文，未翻譯';
       if(j.original){$('#origBox').style.display='block';$('#orig').textContent=j.original}
       tag.textContent='✓ '+(f.name||'照片');
     }catch(err){tag.textContent='✗ '+err.message}
