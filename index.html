@@ -131,7 +131,13 @@ dialog{border:1px solid var(--line);border-radius:14px;padding:16px}.thumbs{disp
 </section>
 
 <section>
-  <h2>⑥ 文件預覽 <span id="pvInfo" class="note"></span></h2>
+  <h2>⑥ 儲存檔名</h2>
+  <div class="row"><input type="text" id="outName" placeholder="新文件" style="flex:1"><span class="note" style="margin:0">.docx</span></div>
+  <p class="note">按下方「儲存／分享」時會用這個檔名。</p>
+</section>
+
+<section>
+  <h2>⑦ 文件預覽 <span id="pvInfo" class="note"></span></h2>
   <div id="paper"><span class="note">尚無內容</span></div>
 </section>
 </main>
@@ -501,6 +507,7 @@ async function loadDoc(file){
     if(file&&!/\.docx$/i.test(file.name))throw new Error('目前只支援 .docx（Word 文件）');
     st.doc=file?await Doc.load(await file.arrayBuffer()):await Doc.blank();
     st.name=file?file.name:'新文件.docx';st.point=null;
+    $('#outName').value=file?file.name.replace(/\.docx$/i,'')+'_已插入':'新文件';
     const has=refresh();
     if(has&&st.info.body_font)$('input[name=sty][value=doc]').checked=true;
     syncStyle();
@@ -674,7 +681,8 @@ $('#btnIns').onclick=()=>{
 $('#btnUndo').onclick=()=>{st.doc.undo();st.point=null;refresh();toast('已復原')};
 $('#btnDown').onclick=async()=>{
   const blob=await st.doc.save('blob');
-  const name=st.name.replace(/\.docx$/i,'')+'_已插入.docx';
+  const base=($('#outName').value.trim()||'新文件').replace(/[\\/:*?"<>|]/g,'_').replace(/\.docx$/i,'');
+  const name=base+'.docx';
   const file=new File([blob],name,{type:blob.type});
   const mobile=/Android|iPhone|iPad/.test(navigator.userAgent);
   if(mobile&&navigator.canShare&&navigator.canShare({files:[file]})){
