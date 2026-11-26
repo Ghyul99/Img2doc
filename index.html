@@ -685,6 +685,12 @@ $('#btnDown').onclick=async()=>{
   const name=base+'.docx';
   const file=new File([blob],name,{type:blob.type});
   const mobile=/Android|iPhone|iPad/.test(navigator.userAgent);
+  if(!mobile&&window.showSaveFilePicker){   // Chrome／Edge：跳出儲存視窗，可自選檔名與位置
+    try{
+      const h=await window.showSaveFilePicker({suggestedName:name,types:[{description:'Word 文件',accept:{'application/vnd.openxmlformats-officedocument.wordprocessingml.document':['.docx']}}]});
+      const w=await h.createWritable();await w.write(blob);await w.close();toast('已儲存');return;
+    }catch(e){if(e.name==='AbortError')return}
+  }
   if(mobile&&navigator.canShare&&navigator.canShare({files:[file]})){
     try{await navigator.share({files:[file]});return}catch(e){if(e.name==='AbortError')return}
   }
